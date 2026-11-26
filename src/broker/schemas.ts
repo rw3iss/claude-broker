@@ -39,7 +39,25 @@ export const SubmitJobBodySchema = z
 
 export type SubmitJobBody = z.infer<typeof SubmitJobBodySchema>;
 
+/** Query-string boolean: 1/true/yes → true, 0/false/no → false. */
+const zQueryBool = z
+  .enum(['1', '0', 'true', 'false', 'yes', 'no'])
+  .transform((v) => v === '1' || v === 'true' || v === 'yes');
+
+export const MAX_IDS_PER_LOOKUP = 200;
+
 export const ListJobsQuerySchema = z.object({
+  /** Comma-separated job ids (max 200). When set, every other filter is ignored. */
+  ids: z
+    .string()
+    .transform((v) => [...new Set(v.split(',').map((x) => x.trim()).filter(Boolean))])
+    .refine((a) => a.length > 0, { message: 'ids must name at least one job' })
+    .refine((a) => a.length <= MAX_IDS_PER_LOOKUP, {
+      message: `at most ${MAX_IDS_PER_LOOKUP} ids per request`,
+    })
+    .optional(),
+  /** Include content + result. Default: yes for listings, NO for an `ids` lookup. */
+  include_content: zQueryBool.optional(),
   status: z.string().optional(),
   session_id: z.string().optional(),
   since: z.coerce.number().int().nonnegative().optional(),
@@ -47,6 +65,36 @@ export const ListJobsQuerySchema = z.object({
   offset: z.coerce.number().int().nonnegative().optional(),
 });
 export type ListJobsQuery = z.infer<typeof ListJobsQuerySchema>;
+
+const nonNegInt = z.number().int().nonnegative();
+
+export const UsageBodySchema = z.object({
+  input_tokens: nonNegInt,
+  cache_read_input_tokens: nonNegInt.default(0),
+  cache_creation_input_tokens: nonNegInt.default(0),
+  output_tokens: nonNegInt,
+  source: z.enum(['exact', 'estimate']),
+});
+export type UsageBody = z.infer<typeof UsageBodySchema>;
+
+/** `before` = ISO-8601 timestamp or epoch milliseconds. */
+const zTimestamp = z.string().min(1).transform((v, ctx) => {
+  const ms = /^\d+$/.test(v) ? Number(v) : Date.parse(v);
+  if (!Number.isFinite(ms)) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, message: 'before must be ISO-8601 or epoch ms' });
+    return z.NEVER;
+  }
+  return ms;
+});
+
+export const PRUNE_DEFAULT_LIMIT = 5000;
+export const PRUNE_MAX_LIMIT = 20000;
+
+export const PruneJobsQuerySchema = z.object({
+  before: zTimestamp,
+  limit: z.coerce.number().int().positive().max(PRUNE_MAX_LIMIT).default(PRUNE_DEFAULT_LIMIT),
+});
+export type PruneJobsQuery = z.infer<typeof PruneJobsQuerySchema>;
 
 export const ListSessionsQuerySchema = z.object({
   status: z.enum(['attached', 'detached']).optional(),

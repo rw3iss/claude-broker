@@ -58,6 +58,13 @@ export const BrokerDefaultsSchema = z.object({
   long_poll_max_sec: z.number().int().positive().default(600),
   client_ref_window_sec: z.number().int().positive().default(86400),
   orphan_grace_sec: z.number().int().positive().default(120),
+  /**
+   * If set, the sweeper deletes TERMINAL jobs (completed/failed/cancelled/
+   * expired/orphaned) created more than this many days ago. Unset = keep forever.
+   */
+  job_retention_days: zOptionalPositiveInt,
+  /** Max job rows the sweeper deletes per tick when job_retention_days is set. */
+  job_retention_batch: z.coerce.number().int().positive().max(20000).default(5000),
 });
 
 /**

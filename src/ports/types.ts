@@ -34,6 +34,19 @@ export interface JobHistoryEntry {
   to: JobStatus;
 }
 
+export type UsageSource = 'exact' | 'estimate';
+
+/** Token usage for one job, as reported via POST /jobs/:id/usage. */
+export interface JobUsage {
+  input_tokens: number;
+  cache_read_input_tokens: number;
+  cache_creation_input_tokens: number;
+  output_tokens: number;
+  source: UsageSource;
+  /** Epoch ms of the write that set these values. */
+  at: number;
+}
+
 export interface Job {
   id: string;
   session_id: string;
@@ -52,6 +65,8 @@ export interface Job {
   dispatched_at: number | null;
   completed_at: number | null;
   expires_at: number;
+  /** Reported token usage; null/absent when none has been reported. */
+  usage?: JobUsage | null;
 }
 
 export interface NewJob {
@@ -65,6 +80,19 @@ export interface NewJob {
   client_ref?: string | null;
   created_at: number;
   expires_at: number;
+}
+
+/** Result of a retention prune: rows removed and terminal rows still older than the cutoff. */
+export interface PruneResult {
+  deleted: number;
+  remaining_older: number;
+}
+
+export interface VacuumResult {
+  /** Main DB file + WAL file, in bytes, before and after. */
+  before: { db_bytes: number; wal_bytes: number };
+  after: { db_bytes: number; wal_bytes: number };
+  duration_ms: number;
 }
 
 export interface JobFilter {

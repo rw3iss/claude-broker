@@ -637,6 +637,8 @@ Full schema and defaults live in [`config/default.yaml`](./config/default.yaml).
 | `broker.defaults.long_poll_max_sec` | `600` | Cap on `/jobs/:id/wait?timeout=` |
 | `broker.defaults.client_ref_window_sec` | `86400` | Idempotency lookup window |
 | `broker.defaults.orphan_grace_sec` | `120` | Grace before dispatched jobs on detached sessions are marked `orphaned` |
+| `broker.defaults.job_retention_days` | (unset = keep forever) | If set, the sweeper deletes TERMINAL jobs (completed/failed/cancelled/expired/orphaned) created more than this many days ago. Pending/dispatched/in_progress jobs are never deleted. |
+| `broker.defaults.job_retention_batch` | `5000` | Max job rows deleted per sweep tick (max 20000), so a large backlog drains over several ticks |
 | `broker.auto_clear.enabled` | `false` | Auto-reset an idle session's context (the automated `/clear`). See [Auto-clearing session context](#auto-clearing-session-context). |
 | `broker.auto_clear.idle_sec` | `180` | Clear only after this many seconds of no job activity |
 | `broker.auto_clear.min_jobs` | `1` | Require at least this many finished jobs since the last clear |
@@ -673,6 +675,8 @@ All variables read anywhere in the codebase, grouped by where they apply:
 | `CLAUDE_BROKER_LOG_DIR` | daemon + `logs` cmd | Log root. Takes precedence over `logging.sessions.dir`. Default `~/.local/state/claude-broker/logs`. |
 | `CLAUDE_BROKER_LOG_MAX_BYTES` | daemon | Roll size for each session's active `jobs.log`. Default `5242880` (5 MB). |
 | `CLAUDE_BROKER_LOG_RETAIN_DAYS` | daemon | If set, the sweeper deletes log files older than this many days. |
+| `CLAUDE_BROKER_JOB_RETENTION_DAYS` | daemon | Default value for `broker.defaults.job_retention_days` (shipped `default.yaml` only — a custom `config.yaml` must carry the key itself). Unset = off. |
+| `CLAUDE_BROKER_JOB_RETENTION_BATCH` | daemon | Default value for `broker.defaults.job_retention_batch`. Default `5000`. |
 | `CLAUDE_BROKER_AUTO_CLEAR` | daemon | `1`/`true` enables auto-clearing an idle session's context. Default off. See [Auto-clearing session context](#auto-clearing-session-context). |
 | `CLAUDE_BROKER_AUTO_CLEAR_IDLE_SEC` | daemon | Seconds of no job activity before clearing. Default `180`. |
 | `CLAUDE_BROKER_AUTO_CLEAR_MIN_JOBS` | daemon | Finished jobs required since the last clear. Default `1`. |
@@ -695,12 +699,16 @@ All variables read anywhere in the codebase, grouped by where they apply:
 | `GET` | `/healthz` | Liveness probe |
 | `GET` | `/metrics` | Prometheus metrics |
 | `POST` | `/jobs` | Submit a job |
-| `GET` | `/jobs` | List jobs (`?status=`, `?session_id=`, `?limit=`) |
+| `GET` | `/jobs` | List jobs (`?status=`, `?session_id=`, `?since=`, `?limit=`, `?offset=`, `?include_content=0`) |
+| `GET` | `/jobs?ids=a,b,c` | Batch lookup (max 200 ids) → `{ items, total, missing }`. Omits `content` + `result` unless `include_content=1`; other filters ignored |
+| `DELETE` | `/jobs?before=<ISO or epoch ms>&limit=N` | Retention: delete TERMINAL jobs created before `before`, oldest first, `limit` default 5000 / max 20000, one transaction → `{ deleted, remaining_older }`. Never deletes pending/dispatched/in_progress |
 | `GET` | `/jobs/:id` | Fetch a job |
 | `GET` | `/jobs/:id/wait?timeout=N` | Long-poll until terminal |
 | `GET` | `/jobs/:id/stream` | SSE stream of state transitions |
 | `DELETE` | `/jobs/:id` | Cancel a job |
 | `POST` | `/jobs/:id/comment` | Append a note to a running job |
+| `POST` | `/jobs/:id/usage` | Record token usage (see below) → `{ applied, usage, job }` |
+| `POST` | `/admin/vacuum` | `PRAGMA wal_checkpoint(TRUNCATE); VACUUM;` → `{ before, after, duration_ms }` (bytes of DB + WAL). **Blocks the whole daemon** for the duration (see below) |
 | `GET` | `/sessions` | List sessions (`?status=`, `?label=`) |
 | `GET` | `/sessions/:id` | Inspect a session |
 | `DELETE` | `/sessions/:id` | Detach a session (does not kill Claude) |
@@ -719,8 +727,41 @@ All variables read anywhere in the codebase, grouped by where they apply:
 
 0.6 additions to existing endpoints: `POST /jobs` accepts `pool`; `GET /sessions`
 and `/sessions/:id` items carry `tui_state`, `tui_detail`, `tui_checked_at`,
-`busy`, `managed`; `/healthz` carries `capabilities: ["pools","fleet","auth","tui"]`
+`busy`, `managed`; `/healthz` carries `capabilities: ["pools","fleet","auth","tui","usage","retention"]`
 (feature-detect on it).
+
+### Token usage
+
+`POST /jobs/:id/usage` with
+`{ input_tokens, cache_read_input_tokens, cache_creation_input_tokens, output_tokens, source }`
+(non-negative integers; the two cache fields default to 0; `source` is `exact` or `estimate`).
+Works on a job in any status. Rules:
+
+| Stored | Incoming | Result |
+|---|---|---|
+| none | `exact` / `estimate` | written, `applied: true` |
+| `estimate` | `exact` / `estimate` | overwritten, `applied: true` |
+| `exact` | `exact` | overwritten (same values = no-op), `applied: true` |
+| `exact` | `estimate` | refused, `applied: false`, stored usage returned |
+
+Unknown job → 404. Every job object the API returns carries `usage`: `null`, or
+`{ input_tokens, cache_read_input_tokens, cache_creation_input_tokens, output_tokens, source, at }`.
+
+### Retention and vacuum
+
+`jobs.sqlite` keeps every prompt and result, so it grows without bound unless
+pruned. Either set `broker.defaults.job_retention_days` (the sweeper deletes one
+batch per tick) or call `DELETE /jobs?before=…` repeatedly until
+`remaining_older` is 0. Deleting rows does not shrink the file; SQLite reuses
+the free pages. To give the space back to the disk, run `POST /admin/vacuum`
+once after a large prune.
+
+`VACUUM` rebuilds the whole file and needs free disk about the size of the
+DB. better-sqlite3 is synchronous, so **the daemon answers nothing — HTTP or
+shim socket — until it finishes** (seconds per hundred MB; minutes for a
+multi-GB file). Submitters time out meanwhile; attached sessions get their
+heartbeats credited afterwards so they are not evicted. The connection uses
+better-sqlite3's default `busy_timeout` of 5000 ms.
 
 Schemas and full payload shapes: [docs/architecture.md](./docs/architecture.md).
 

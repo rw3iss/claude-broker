@@ -94,7 +94,20 @@ By default the SQLite database lives at
 sqlite3 ~/.local/state/claude-broker/jobs.sqlite ".backup '/path/to/backup.sqlite'"
 ```
 
-The database is small (a single table) and online backups are safe.
+Online backups are safe. The database is one table, but each row keeps the
+full prompt and result, so it grows without bound unless pruned:
+
+```bash
+# Keep 30 days, applied by the sweeper one batch per tick (config or env):
+#   broker.defaults.job_retention_days: 30   |   CLAUDE_BROKER_JOB_RETENTION_DAYS=30
+# Or prune by hand, repeating until remaining_older is 0:
+curl -X DELETE -H "Authorization: Bearer $CLAUDE_BROKER_TOKEN" \
+  "http://127.0.0.1:4180/jobs?before=$(date -u -d '30 days ago' +%FT%TZ)&limit=20000"
+# Then give the space back to the disk (blocks the daemon while it runs):
+curl -X POST -H "Authorization: Bearer $CLAUDE_BROKER_TOKEN" http://127.0.0.1:4180/admin/vacuum
+```
+
+Only terminal jobs are ever deleted. See the README's "Retention and vacuum".
 
 ## Health checks
 

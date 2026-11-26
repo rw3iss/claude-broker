@@ -144,6 +144,13 @@ export async function startBroker(opts: StartBrokerOptions): Promise<BrokerHandl
       sessionLogging.enabled && sessionLogging.retain_days
         ? { root: logRoot, retainDays: sessionLogging.retain_days }
         : undefined,
+    // Job-row retention: off unless broker.defaults.job_retention_days is set.
+    jobRetention: config.broker.defaults.job_retention_days
+      ? {
+          retainDays: config.broker.defaults.job_retention_days,
+          batchSize: config.broker.defaults.job_retention_batch,
+        }
+      : undefined,
   });
   sweeper.start();
 

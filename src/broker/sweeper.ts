@@ -21,6 +21,11 @@ export interface SweeperOptions {
   batchSize?: number;
   /** If set, each tick deletes session-log files older than retainDays. */
   logRetention?: { root: string; retainDays: number };
+  /**
+   * If set, each tick deletes up to `batchSize` TERMINAL jobs created more than
+   * retainDays ago (oldest first). Non-terminal jobs are never deleted.
+   */
+  jobRetention?: { retainDays: number; batchSize: number };
   /** Called on every tick; useful for tests. */
   onTick?: () => void;
 }
@@ -36,6 +41,7 @@ export class Sweeper {
   private readonly orphanGraceMs: number;
   private readonly batchSize: number;
   private readonly logRetention: { root: string; retainDays: number } | undefined;
+  private readonly jobRetention: { retainDays: number; batchSize: number } | undefined;
   private readonly onTick: (() => void) | undefined;
   private timer: NodeJS.Timeout | null = null;
 
@@ -50,6 +56,7 @@ export class Sweeper {
     this.orphanGraceMs = opts.orphanGraceMs;
     this.batchSize = opts.batchSize ?? 100;
     this.logRetention = opts.logRetention;
+    this.jobRetention = opts.jobRetention;
     this.onTick = opts.onTick;
   }
 
@@ -109,6 +116,19 @@ export class Sweeper {
           this.logger.info(
             { count: deleted.length, retainDays: this.logRetention.retainDays },
             'pruned old session logs',
+          );
+        }
+      }
+
+      // 5. Retention: prune terminal job rows older than job_retention_days,
+      //    one bounded batch per tick so a large backlog drains gradually.
+      if (this.jobRetention) {
+        const cutoff = now - this.jobRetention.retainDays * 24 * 60 * 60 * 1000;
+        const out = await this.store.deleteTerminalBefore(cutoff, this.jobRetention.batchSize);
+        if (out.deleted > 0) {
+          this.logger.info(
+            { ...out, retainDays: this.jobRetention.retainDays },
+            'pruned old terminal jobs',
           );
         }
       }

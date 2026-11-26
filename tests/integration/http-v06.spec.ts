@@ -114,7 +114,7 @@ describe('HTTP 0.6', () => {
 
   it('healthz advertises the 0.6 capabilities', async () => {
     const r = await http.fastify.inject({ method: 'GET', url: '/healthz' });
-    expect(r.json().capabilities).toEqual(['pools', 'fleet', 'auth', 'tui']);
+    expect(r.json().capabilities).toEqual(['pools', 'fleet', 'auth', 'tui', 'usage', 'retention']);
   });
 
   it('POST /jobs by pool picks the least-busy healthy member', async () => {

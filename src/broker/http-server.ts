@@ -24,7 +24,9 @@ import {
   CommentBodySchema,
   ListJobsQuerySchema,
   ListSessionsQuerySchema,
+  PruneJobsQuerySchema,
   SubmitJobBodySchema,
+  UsageBodySchema,
   WaitQuerySchema,
 } from './schemas.js';
 import { TERMINAL_STATUSES, type Job, type JobStatus } from '../ports/types.js';
@@ -59,7 +61,7 @@ export interface HttpServerOptions {
   claudeBin?: () => string | null;
 }
 
-export const CAPABILITIES = ['pools', 'fleet', 'auth', 'tui'] as const;
+export const CAPABILITIES = ['pools', 'fleet', 'auth', 'tui', 'usage', 'retention'] as const;
 
 export interface BuiltHttpServer {
   fastify: FastifyInstance;
@@ -158,7 +160,7 @@ export function buildHttpServer(opts: HttpServerOptions): BuiltHttpServer {
       const busy = await opts.service.busyCounts([session.id]);
       return {
         ...serializeSession(session, busy.get(session.id) ?? 0),
-        recent_jobs: recent.items.map(serializeJob),
+        recent_jobs: recent.items.map((j) => serializeJob(j)),
       };
     },
   );
@@ -329,6 +331,18 @@ export function buildHttpServer(opts: HttpServerOptions): BuiltHttpServer {
   fastify.get('/jobs', async (req) => {
     await requireAuth(req);
     const q = ListJobsQuerySchema.parse(req.query ?? {});
+    if (q.ids) {
+      // Batch lookup for reconcilers: status/timestamps/meta/usage, and NOT the
+      // (potentially megabyte-sized) content + result unless asked for.
+      const body = q.include_content ?? false;
+      const jobs = await opts.service.getMany(q.ids, { includeContent: body });
+      const found = new Set(jobs.map((j) => j.id));
+      return {
+        items: jobs.map((j) => serializeJob(j, { body })),
+        total: jobs.length,
+        missing: q.ids.filter((id) => !found.has(id)),
+      };
+    }
     const status = q.status
       ? (q.status.split(',').filter(Boolean) as JobStatus[])
       : undefined;
@@ -339,10 +353,47 @@ export function buildHttpServer(opts: HttpServerOptions): BuiltHttpServer {
       limit: q.limit,
       offset: q.offset,
     });
+    const body = q.include_content ?? true;
     return {
-      items: result.items.map(serializeJob),
+      items: result.items.map((j) => serializeJob(j, { body })),
       total: result.total,
     };
+  });
+
+  // Retention: delete TERMINAL jobs created before `before`, oldest first,
+  // at most `limit` per call (one transaction). Pending / dispatched /
+  // in_progress jobs are never touched. Call repeatedly until remaining_older = 0.
+  fastify.delete('/jobs', async (req) => {
+    await requireAuth(req);
+    const q = PruneJobsQuerySchema.parse(req.query ?? {});
+    const out = await opts.service.pruneTerminal(q.before, q.limit);
+    opts.logger.info(
+      { before: toIso(q.before), limit: q.limit, ...out },
+      'pruned terminal jobs (http)',
+    );
+    return out;
+  });
+
+  // Maintenance: checkpoint the WAL and VACUUM the job DB. Blocks the daemon
+  // (every endpoint + the shim socket) for the duration — minutes on a
+  // multi-GB file — and needs free disk about the size of the DB.
+  fastify.post('/admin/vacuum', async (req, reply) => {
+    await requireAuth(req);
+    const out = await opts.service.vacuum();
+    if (!out) {
+      void reply.status(501).send({
+        error: { code: 'not_implemented', message: 'job store does not support vacuum' },
+      });
+      return;
+    }
+    // The event loop was blocked, so heartbeats queued meanwhile have not been
+    // read yet and the sweeper's timer fires before socket I/O. Credit every
+    // attached session so it is not evicted for the time WE were stalled.
+    for (const sess of opts.sessions.list({ status: 'attached' })) {
+      opts.sessions.heartbeat(sess.id);
+    }
+    opts.logger.info(out, 'vacuumed job store');
+    return out;
   });
 
   fastify.get<{ Params: { id: string } }>('/jobs/:id', async (req) => {
@@ -419,6 +470,15 @@ export function buildHttpServer(opts: HttpServerOptions): BuiltHttpServer {
     },
   );
 
+  // Token usage for a job (any status). Exact overwrites estimate, never the
+  // reverse; `applied: false` means the write was refused for that reason.
+  fastify.post<{ Params: { id: string } }>('/jobs/:id/usage', async (req) => {
+    await requireAuth(req);
+    const body = UsageBodySchema.parse(req.body ?? {});
+    const { job, applied } = await opts.service.setUsage(req.params.id, body);
+    return { applied, usage: serializeUsage(job), job: serializeJob(job, { body: false }) };
+  });
+
   fastify.post<{ Params: { id: string } }>(
     '/jobs/:id/comment',
     async (req) => {
@@ -444,18 +504,34 @@ export function buildHttpServer(opts: HttpServerOptions): BuiltHttpServer {
   };
 }
 
-function serializeJob(job: Job): Record<string, unknown> {
+function serializeUsage(job: Job): Record<string, unknown> | null {
+  const u = job.usage;
+  if (!u) return null;
+  return {
+    input_tokens: u.input_tokens,
+    cache_read_input_tokens: u.cache_read_input_tokens,
+    cache_creation_input_tokens: u.cache_creation_input_tokens,
+    output_tokens: u.output_tokens,
+    source: u.source,
+    at: toIso(u.at),
+  };
+}
+
+/** `body: false` omits content + result (the large fields). */
+function serializeJob(job: Job, opts: { body?: boolean } = {}): Record<string, unknown> {
+  const body = opts.body !== false;
   return {
     id: job.id,
     session_id: job.session_id,
     status: job.status,
-    content: job.content,
+    ...(body ? { content: job.content } : {}),
     meta: job.meta,
     priority: job.priority,
     mode: job.mode,
     ttl_sec: job.ttl_sec,
     client_ref: job.client_ref,
-    result: job.result,
+    ...(body ? { result: job.result } : {}),
+    usage: serializeUsage(job),
     error: job.error,
     progress_notes: job.progress_notes,
     history: job.history,

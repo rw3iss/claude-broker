@@ -5,7 +5,9 @@ import type {
   JobEvent,
   JobFilter,
   JobStatus,
+  JobUsage,
   NewJob,
+  PruneResult,
 } from '../../ports/types.js';
 
 export interface PostgresJobStoreOptions {
@@ -70,6 +72,15 @@ export class PostgresJobStore implements JobStore {
     throw new Error('not implemented');
   }
   findPending(_sessionId: string, _limit: number): Promise<Job[]> {
+    throw new Error('not implemented');
+  }
+  setUsage(_jobId: string, _usage: JobUsage): Promise<{ job: Job; applied: boolean } | null> {
+    throw new Error('not implemented');
+  }
+  getMany(_ids: string[], _opts?: { includeContent?: boolean }): Promise<Job[]> {
+    throw new Error('not implemented');
+  }
+  deleteTerminalBefore(_before: number, _limit: number): Promise<PruneResult> {
     throw new Error('not implemented');
   }
   subscribe(

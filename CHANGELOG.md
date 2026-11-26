@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+- **Token usage per job**: `POST /jobs/:id/usage` (exact overwrites estimate, never the reverse); every job
+  object carries `usage` (null or `{ input_tokens, cache_read_input_tokens, cache_creation_input_tokens,
+  output_tokens, source, at }`). Migration `003` adds the nullable columns + a `(status, created_at)` index.
+- **Batch lookup**: `GET /jobs?ids=a,b,c` (max 200) → `{ items, total, missing }`, without content/result
+  unless `include_content=1`. `include_content=0` also works on plain listings.
+- **Retention**: `DELETE /jobs?before=&limit=` deletes terminal jobs only; `broker.defaults.job_retention_days`
+  (+ `job_retention_batch`) lets the sweeper do it per tick. Off by default.
+- `POST /admin/vacuum` (checkpoint + VACUUM, blocks the daemon while it runs).
+- `/healthz` capabilities gain `usage` and `retention`.
+
 ## 0.6.0 — 2026-11-05
 
 Robustness release, from running long-lived worker pools (CivicGate) in production.

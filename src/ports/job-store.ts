@@ -1,5 +1,8 @@
 import type {
   Job,
+  JobUsage,
+  PruneResult,
+  VacuumResult,
   JobEvent,
   JobFilter,
   JobStatus,
@@ -41,6 +44,24 @@ export interface JobStore {
 
   /** Returns pending jobs for a session, FIFO ordered. */
   findPending(sessionId: string, limit: number): Promise<Job[]>;
+
+  /**
+   * Record token usage. Returns null when the job does not exist. `applied` is
+   * false when the write was refused (an estimate never replaces an exact).
+   */
+  setUsage(jobId: string, usage: JobUsage): Promise<{ job: Job; applied: boolean } | null>;
+
+  /** Fetch many jobs by id. `includeContent: false` skips content + result. */
+  getMany(ids: string[], opts?: { includeContent?: boolean }): Promise<Job[]>;
+
+  /**
+   * Delete up to `limit` TERMINAL jobs created before `before` (epoch ms),
+   * oldest first, in one transaction. Never touches non-terminal jobs.
+   */
+  deleteTerminalBefore(before: number, limit: number): Promise<PruneResult>;
+
+  /** Checkpoint the WAL and rebuild the file. Optional (SQLite only). */
+  vacuum?(): Promise<VacuumResult>;
 
   /** Adapters that can't notify wake-ups should not implement this. */
   subscribe?(handler: (e: JobEvent) => void): { unsubscribe: () => void };

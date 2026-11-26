@@ -11,8 +11,13 @@ import type {
   JobPriority,
   JobProgressNote,
   JobStatus,
+  JobUsage,
   NewJob,
+  PruneResult,
+  UsageSource,
+  VacuumResult,
 } from '../../ports/types.js';
+import { TERMINAL_STATUSES } from '../../ports/types.js';
 import {
   appliedMigrations,
   loadMigrationsFromDir,
@@ -49,13 +54,32 @@ interface Row {
   dispatched_at: number | null;
   completed_at: number | null;
   expires_at: number;
+  tokens_in?: number | null;
+  tokens_cache_read?: number | null;
+  tokens_cache_write?: number | null;
+  tokens_out?: number | null;
+  tokens_source?: string | null;
+  usage_at?: number | null;
 }
+
+/** Every column except the two potentially-large text bodies (content, result_json). */
+const LIGHT_COLUMNS = [
+  'id', 'session_id', 'client_ref', 'status', 'priority', 'mode',
+  'meta_json', 'error', 'progress_json', 'history_json', 'ttl_sec',
+  'created_at', 'dispatched_at', 'completed_at', 'expires_at',
+  'tokens_in', 'tokens_cache_read', 'tokens_cache_write', 'tokens_out',
+  'tokens_source', 'usage_at',
+].join(', ');
+
+const TERMINAL_LIST = [...TERMINAL_STATUSES].map((s) => `'${s}'`).join(', ');
 
 export class SqliteJobStore implements JobStore {
   private readonly db: Database.Database;
   private readonly clock: Clock;
+  private readonly path: string;
 
   constructor(opts: SqliteJobStoreOptions) {
+    this.path = opts.path;
     this.clock = opts.clock;
     const dir = path.dirname(opts.path);
     if (opts.path !== ':memory:' && !fs.existsSync(dir)) {
@@ -77,6 +101,109 @@ export class SqliteJobStore implements JobStore {
 
   appliedMigrations(): string[] {
     return appliedMigrations(this.db);
+  }
+
+  /** busy_timeout in ms (better-sqlite3 sets 5000 unless `timeout` is passed). */
+  busyTimeoutMs(): number {
+    return this.db.pragma('busy_timeout', { simple: true }) as number;
+  }
+
+  async setUsage(
+    jobId: string,
+    usage: JobUsage,
+  ): Promise<{ job: Job; applied: boolean } | null> {
+    const tx = this.db.transaction(() => {
+      // An exact write always lands; an estimate lands only over nothing or
+      // over another estimate.
+      const res = this.db
+        .prepare(
+          `UPDATE jobs SET
+             tokens_in = @input_tokens,
+             tokens_cache_read = @cache_read_input_tokens,
+             tokens_cache_write = @cache_creation_input_tokens,
+             tokens_out = @output_tokens,
+             tokens_source = @source,
+             usage_at = @at
+           WHERE id = @id
+             AND (@source = 'exact' OR tokens_source IS NULL OR tokens_source = 'estimate')`,
+        )
+        .run({ ...usage, id: jobId });
+      const row = this.db
+        .prepare<[string]>(`SELECT * FROM jobs WHERE id = ?`)
+        .get(jobId) as Row | undefined;
+      return row ? { row, applied: res.changes === 1 } : null;
+    });
+    const out = tx();
+    return out ? { job: rowToJob(out.row), applied: out.applied } : null;
+  }
+
+  async getMany(
+    ids: string[],
+    opts: { includeContent?: boolean } = {},
+  ): Promise<Job[]> {
+    if (ids.length === 0) return [];
+    const cols = opts.includeContent === false ? LIGHT_COLUMNS : '*';
+    const rows = this.db
+      .prepare(
+        `SELECT ${cols} FROM jobs WHERE id IN (${ids.map(() => '?').join(', ')})`,
+      )
+      .all(...ids) as Row[];
+    const byId = new Map(rows.map((r) => [r.id, r]));
+    // Preserve the caller's order; drop unknown ids.
+    return ids
+      .map((id) => byId.get(id))
+      .filter((r): r is Row => Boolean(r))
+      .map(rowToJob);
+  }
+
+  async deleteTerminalBefore(before: number, limit: number): Promise<PruneResult> {
+    const tx = this.db.transaction(() => {
+      const res = this.db
+        .prepare<[number, number]>(
+          `DELETE FROM jobs WHERE id IN (
+             SELECT id FROM jobs
+             WHERE status IN (${TERMINAL_LIST}) AND created_at < ?
+             ORDER BY created_at ASC
+             LIMIT ?
+           )`,
+        )
+        .run(before, limit);
+      const remaining = (this.db
+        .prepare<[number]>(
+          `SELECT COUNT(*) AS c FROM jobs
+           WHERE status IN (${TERMINAL_LIST}) AND created_at < ?`,
+        )
+        .get(before) as { c: number }).c;
+      return { deleted: res.changes, remaining_older: remaining };
+    });
+    return tx();
+  }
+
+  /**
+   * Checkpoint + VACUUM. SYNCHRONOUS: better-sqlite3 blocks the Node event
+   * loop for the whole rebuild, so the daemon answers nothing until it ends.
+   * VACUUM in WAL mode writes the rebuilt pages into the WAL, so it is
+   * checkpointed (TRUNCATE) again afterwards to give the space back.
+   */
+  async vacuum(): Promise<VacuumResult> {
+    const before = this.fileSizes();
+    const t0 = Date.now();
+    this.db.pragma('wal_checkpoint(TRUNCATE)');
+    this.db.exec('VACUUM');
+    this.db.pragma('wal_checkpoint(TRUNCATE)');
+    return { before, after: this.fileSizes(), duration_ms: Date.now() - t0 };
+  }
+
+  private fileSizes(): { db_bytes: number; wal_bytes: number } {
+    const size = (p: string): number => {
+      try {
+        return fs.statSync(p).size;
+      } catch {
+        return 0;
+      }
+    };
+    if (this.path === ':memory:') return { db_bytes: 0, wal_bytes: 0 };
+    return { db_bytes: size(this.path), wal_bytes: size(`${this.path}-wal`) };
   }
 
   async insert(job: NewJob): Promise<Job> {
@@ -339,7 +466,7 @@ function rowToJob(row: Row): Job {
     status: row.status as JobStatus,
     priority: row.priority as JobPriority,
     mode: row.mode as JobMode,
-    content: row.content,
+    content: row.content ?? '',
     meta: JSON.parse(row.meta_json) as Record<string, string>,
     ttl_sec: row.ttl_sec,
     client_ref: row.client_ref,
@@ -351,5 +478,16 @@ function rowToJob(row: Row): Job {
     dispatched_at: row.dispatched_at,
     completed_at: row.completed_at,
     expires_at: row.expires_at,
+    usage:
+      row.tokens_source == null
+        ? null
+        : {
+            input_tokens: row.tokens_in ?? 0,
+            cache_read_input_tokens: row.tokens_cache_read ?? 0,
+            cache_creation_input_tokens: row.tokens_cache_write ?? 0,
+            output_tokens: row.tokens_out ?? 0,
+            source: row.tokens_source as UsageSource,
+            at: row.usage_at ?? 0,
+          },
   };
 }

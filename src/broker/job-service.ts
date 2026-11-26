@@ -10,6 +10,9 @@ import type {
   JobPriority,
   JobStatus,
   NewJob,
+  PruneResult,
+  UsageSource,
+  VacuumResult,
 } from '../ports/types.js';
 import { TERMINAL_STATUSES } from '../ports/types.js';
 import {
@@ -193,6 +196,42 @@ export class JobService {
     offset?: number;
   }) {
     return this.store.list(filter);
+  }
+
+  /** Many jobs by id (unknown ids dropped). `includeContent: false` skips content + result. */
+  async getMany(ids: string[], opts: { includeContent?: boolean } = {}): Promise<Job[]> {
+    return this.store.getMany(ids, opts);
+  }
+
+  /**
+   * Record token usage for a job (any status). Exact overwrites estimate, never
+   * the reverse; a refused write returns the job unchanged with applied=false.
+   * Re-sending the same values is a no-op apart from the timestamp.
+   */
+  async setUsage(
+    jobId: string,
+    input: {
+      input_tokens: number;
+      cache_read_input_tokens: number;
+      cache_creation_input_tokens: number;
+      output_tokens: number;
+      source: UsageSource;
+    },
+  ): Promise<{ job: Job; applied: boolean }> {
+    const out = await this.store.setUsage(jobId, { ...input, at: this.clock.now() });
+    if (!out) throw new NotFoundError('job', jobId);
+    return out;
+  }
+
+  /** Retention: delete up to `limit` terminal jobs created before `before` (epoch ms). */
+  async pruneTerminal(before: number, limit: number): Promise<PruneResult> {
+    return this.store.deleteTerminalBefore(before, limit);
+  }
+
+  /** Checkpoint + VACUUM the job store; null when the store does not support it. */
+  async vacuum(): Promise<VacuumResult | null> {
+    if (!this.store.vacuum) return null;
+    return this.store.vacuum();
   }
 
   async cancel(jobId: string): Promise<Job> {
